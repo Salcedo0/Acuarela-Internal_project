@@ -20,7 +20,9 @@ export default function LogPanel({ sent, failed, skipped, progress, status }) {
         cedula: row.cedula,
         direccion: row.direccion,
         mensaje: row.mensaje || "",
-        detalle: row.sid || "",
+        detalle: row.duplicado
+          ? `ya enviado antes, no se repitio ${row.sid || ""}`.trim()
+          : row.sid || "",
       })),
       ...failed.map((row) => ({
         estado: "fallido",
@@ -122,7 +124,7 @@ export default function LogPanel({ sent, failed, skipped, progress, status }) {
             number={row.number}
             cedula={row.cedula}
             direccion={row.direccion}
-            status="Enviado"
+            status={row.duplicado ? "Ya enviado antes" : "Enviado"}
           />
         ))}
       </LogSection>

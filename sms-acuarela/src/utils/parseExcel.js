@@ -35,8 +35,11 @@ function buildReader(row) {
   };
 }
 
-function detectFormato(rows) {
-  const keys = new Set(Object.keys(rows[0] || {}).map(normalizeKey));
+// Los encabezados se leen de la fila 1 de la hoja, no de la primera fila de datos:
+// sheet_to_json omite las celdas vacias, asi que si la fila 2 no trae telefono
+// la columna "desaparece" y el archivo entero se rechazaba.
+function detectFormato(headers) {
+  const keys = new Set(headers.map(normalizeKey));
 
   if (keys.has("celular") && keys.has("mensaje_sms")) return FORMATO_CONSOLIDADO;
   if (keys.has("telefono")) return FORMATO_CLASICO;
@@ -54,7 +57,8 @@ function parseRows(rows, formato, { normalizarTildes }) {
 
   rows.forEach((row, index) => {
     const read = buildReader(row);
-    const fila = index + 2;
+    // __rowNum__ es la fila real (base 0) en la hoja; index + 2 se corre si hay filas en blanco.
+    const fila = Number.isInteger(row.__rowNum__) ? row.__rowNum__ + 1 : index + 2;
 
     if (formato === FORMATO_CONSOLIDADO) {
       const rawTel = read("celular", "telefono");
@@ -135,16 +139,20 @@ export function parseExcel(file, options = {}) {
       try {
         const wb = XLSX.read(event.target.result, { type: "binary" });
         const ws = wb.Sheets[wb.SheetNames[0]];
-        const rows = XLSX.utils.sheet_to_json(ws);
+        const rows = ws ? XLSX.utils.sheet_to_json(ws) : [];
 
         if (rows.length === 0) {
           throw new Error("La primera hoja del Excel esta vacia.");
         }
 
-        const formato = detectFormato(rows);
+        const headerRow = XLSX.utils.sheet_to_json(ws, { header: 1, blankrows: false })[0] || [];
+        const headers = headerRow.filter(
+          (cell) => cell !== undefined && cell !== null && String(cell).trim() !== ""
+        );
+        const formato = detectFormato(headers);
 
         if (!formato) {
-          const encontradas = Object.keys(rows[0] || {}).join(", ");
+          const encontradas = headers.join(", ");
           throw new Error(
             `No se reconocen las columnas del Excel. Se encontro: ${encontradas}. ` +
               `Se espera "celular" + "mensaje_sms", o el formato clasico con "TELEFONO".`

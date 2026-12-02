@@ -5,7 +5,7 @@ import path from "node:path";
 import { parseExcel, FORMATO_CONSOLIDADO } from "../src/utils/parseExcel.js";
 import { countSegments, nonGsmChars } from "../src/utils/smsSegments.js";
 
-const BATCH_SIZE = 50;
+const BATCH_SIZE = 25; // igual que src/App.jsx
 
 // El parser corre en el navegador; aca le damos un FileReader equivalente.
 globalThis.FileReader = class {

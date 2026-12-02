@@ -6,7 +6,7 @@ import SendButton from "./components/SendButton.jsx";
 import LogPanel from "./components/LogPanel.jsx";
 import { CYCLES } from "./constants/cycles.js";
 import { parseExcel, FORMATO_CONSOLIDADO } from "./utils/parseExcel.js";
-import { buildSmsMessage, SMS_LIMIT } from "./utils/message.js";
+import { buildSmsMessage, cycleDateProblem, SMS_LIMIT } from "./utils/message.js";
 
 // Se define en build con VITE_SEND_ENDPOINT (ver .env.example).
 // El fallback es solo para desarrollo local.
@@ -14,7 +14,83 @@ const SEND_ENDPOINT =
   import.meta.env.VITE_SEND_ENDPOINT || "http://localhost:3001/send-sms";
 
 // Lotes chicos: 2974 envios en una sola peticion se mueren por timeout del proxy.
-const BATCH_SIZE = 50;
+// 25 por lote mantiene cada peticion muy por debajo de los 30-60 s tipicos de un proxy.
+const BATCH_SIZE = 25;
+
+const CYCLES_STORAGE_KEY = "acuarela-sms-ciclos";
+const API_KEY_STORAGE_KEY = "acuarela-sms-clave";
+
+function readStorage(key) {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStorage(key, value) {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // Modo privado o almacenamiento lleno: la app sigue funcionando sin recordar.
+  }
+}
+
+// Las fechas editadas en la interfaz se guardan en el navegador para no perderlas al recargar.
+function loadCycles() {
+  let saved = {};
+  try {
+    saved = JSON.parse(readStorage(CYCLES_STORAGE_KEY) || "{}") || {};
+  } catch {
+    saved = {};
+  }
+
+  return Object.fromEntries(
+    Object.entries(CYCLES).map(([id, cycle]) => {
+      const fecha = saved[id]?.fechaMaxima;
+      if (cycle.pendiente || typeof fecha !== "string" || !fecha.trim()) {
+        return [id, cycle];
+      }
+      return [id, { ...cycle, fechaMaxima: fecha }];
+    })
+  );
+}
+
+// Error que debe detener todo el envio (clave mala, backend sin configurar),
+// no solo marcar un lote como fallido.
+class FatalSendError extends Error {}
+
+async function postSms(body, apiKey) {
+  const response = await fetch(SEND_ENDPOINT, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Api-Key": apiKey,
+    },
+    body: JSON.stringify(body),
+  });
+
+  const payload = await response.json().catch(() => ({}));
+
+  if (response.status === 401 || response.status === 503) {
+    throw new FatalSendError(payload.error || "El backend rechazo la clave de envio.");
+  }
+
+  if (!response.ok) {
+    throw new Error(payload.error || "El backend rechazo el envio.");
+  }
+
+  return payload;
+}
+
+function resultLogFields(result) {
+  return {
+    status: result?.status === "sent" ? "sent" : "failed",
+    error: result?.error || "",
+    sid: result?.sid || "",
+    duplicado: Boolean(result?.duplicate),
+  };
+}
 
 const emptyData = {
   validos: [],
@@ -35,7 +111,9 @@ function chunk(list, size) {
 }
 
 export default function App() {
-  const [cycles, setCycles] = useState(() => CYCLES);
+  const [cycles, setCycles] = useState(loadCycles);
+  const [apiKey, setApiKey] = useState(() => readStorage(API_KEY_STORAGE_KEY) || "");
+  const [sendError, setSendError] = useState("");
   const [multiCycleEnabled, setMultiCycleEnabled] = useState(false);
   const [activeCycleId, setActiveCycleId] = useState("1");
   const [selectedCycleIds, setSelectedCycleIds] = useState(["1"]);
@@ -63,6 +141,16 @@ export default function App() {
           message: buildSmsMessage(cycle),
         })),
     [cycles, selectedCycleIds]
+  );
+
+  const dateProblems = useMemo(
+    () =>
+      isConsolidado
+        ? []
+        : selectedCycleIds
+            .map((cycleId) => cycleDateProblem(cycles[cycleId]))
+            .filter(Boolean),
+    [isConsolidado, cycles, selectedCycleIds]
   );
 
   const fixedCount = useMemo(
@@ -98,6 +186,7 @@ export default function App() {
     setSentLogs([]);
     setFailedLogs([]);
     setSendState("idle");
+    setSendError("");
     setProgress({ current: 0, total: 0 });
     setShowConfetti(false);
 
@@ -122,6 +211,7 @@ export default function App() {
     let processed = 0;
 
     setSendState("loading");
+    setSendError("");
     setSentLogs([]);
     setFailedLogs([]);
     setProgress({ current: 0, total: recipients.length });
@@ -129,6 +219,7 @@ export default function App() {
     cancelRef.current = false;
 
     let failedCount = 0;
+    let aborted = false;
 
     for (const batch of batches) {
       if (cancelRef.current) break;
@@ -136,23 +227,16 @@ export default function App() {
       const byRef = new Map(batch.map((row) => [row.fila, row]));
 
       try {
-        const response = await fetch(SEND_ENDPOINT, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
+        const payload = await postSms(
+          {
             items: batch.map((row) => ({
               number: row.telefono,
               message: row.mensaje,
               ref: row.fila,
             })),
-          }),
-        });
-
-        const payload = await response.json().catch(() => ({}));
-
-        if (!response.ok) {
-          throw new Error(payload.error || "El backend rechazo el lote.");
-        }
+          },
+          apiKey.trim()
+        );
 
         const results = Array.isArray(payload.results) ? payload.results : [];
 
@@ -163,9 +247,7 @@ export default function App() {
             cycleId: `fila-${row.fila ?? result.ref}`,
             cycleName: row.nombre || "",
             number: result.number,
-            status: result.status === "sent" ? "sent" : "failed",
-            error: result.error || "",
-            sid: result.sid || "",
+            ...resultLogFields(result),
           };
 
           if (logItem.status === "sent") {
@@ -196,6 +278,13 @@ export default function App() {
             ]);
           });
       } catch (error) {
+        if (error instanceof FatalSendError) {
+          // Nada de este lote salio: se detiene todo en vez de marcar miles de filas como fallidas.
+          aborted = true;
+          setSendError(`Envio detenido: ${error.message}`);
+          break;
+        }
+
         batch.forEach((row) => {
           failedCount += 1;
           setFailedLogs((current) => [
@@ -218,7 +307,7 @@ export default function App() {
 
     setSendState("done");
 
-    if (!cancelRef.current && recipients.length > 0 && failedCount === 0) {
+    if (!aborted && !cancelRef.current && recipients.length > 0 && failedCount === 0) {
       setShowConfetti(true);
       window.setTimeout(() => setShowConfetti(false), 3800);
     }
@@ -236,6 +325,7 @@ export default function App() {
     let processed = 0;
 
     setSendState("loading");
+    setSendError("");
     setSentLogs([]);
     setFailedLogs([]);
     setProgress({ current: 0, total: totalSends });
@@ -244,32 +334,22 @@ export default function App() {
 
     const sent = [];
     const failed = [];
+    let aborted = false;
 
     for (const cycleMessage of messagesToSend) {
-      if (cancelRef.current) break;
+      if (cancelRef.current || aborted) break;
 
       for (const recipient of recipients) {
         if (cancelRef.current) break;
 
-        processed += 1;
-
         try {
-          const response = await fetch(SEND_ENDPOINT, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
+          const payload = await postSms(
+            {
               numbers: [recipient.telefono],
               message: cycleMessage.message,
-            }),
-          });
-
-          const payload = await response.json().catch(() => ({}));
-
-          if (!response.ok) {
-            throw new Error(payload.error || "El backend rechazo el envio.");
-          }
+            },
+            apiKey.trim()
+          );
 
           const result = payload.results?.[0];
           const logItem = {
@@ -277,9 +357,8 @@ export default function App() {
             cycleId: cycleMessage.cycleId,
             cycleName: cycleMessage.cycleName,
             number: recipient.telefono,
-            status: result?.status || "failed",
-            error: result?.error || "",
-            sid: result?.sid || "",
+            ...resultLogFields(result),
+            error: result ? result.error || "" : "El backend no devolvio resultado.",
           };
 
           if (logItem.status === "sent") {
@@ -290,6 +369,12 @@ export default function App() {
             setFailedLogs((current) => [...current, logItem]);
           }
         } catch (error) {
+          if (error instanceof FatalSendError) {
+            aborted = true;
+            setSendError(`Envio detenido: ${error.message}`);
+            break;
+          }
+
           const logItem = {
             ...recipient,
             cycleId: cycleMessage.cycleId,
@@ -302,13 +387,14 @@ export default function App() {
           setFailedLogs((current) => [...current, logItem]);
         }
 
+        processed += 1;
         setProgress({ current: processed, total: totalSends });
       }
     }
 
     setSendState("done");
 
-    if (!cancelRef.current && totalSends > 0 && failed.length === 0) {
+    if (!aborted && !cancelRef.current && totalSends > 0 && failed.length === 0) {
       setShowConfetti(true);
       window.setTimeout(() => setShowConfetti(false), 3800);
     }
@@ -354,24 +440,53 @@ export default function App() {
   }
 
   function handleCycleSave(cycleId, updates) {
-    setCycles((currentCycles) => ({
-      ...currentCycles,
-      [cycleId]: {
-        ...currentCycles[cycleId],
-        ...updates,
-      },
-    }));
+    setCycles((currentCycles) => {
+      const nextCycles = {
+        ...currentCycles,
+        [cycleId]: {
+          ...currentCycles[cycleId],
+          ...updates,
+        },
+      };
+
+      const toStore = Object.fromEntries(
+        Object.entries(nextCycles)
+          .filter(([, cycle]) => !cycle.pendiente)
+          .map(([id, cycle]) => [id, { fechaMaxima: cycle.fechaMaxima }])
+      );
+      writeStorage(CYCLES_STORAGE_KEY, JSON.stringify(toStore));
+
+      return nextCycles;
+    });
+  }
+
+  function handleApiKeyChange(value) {
+    setApiKey(value);
+    setSendError("");
+    writeStorage(API_KEY_STORAGE_KEY, value.trim());
   }
 
   const messageTooLong =
     !isConsolidado &&
     selectedMessages.some((cycleMessage) => cycleMessage.message.length > SMS_LIMIT);
+  const missingApiKey = apiKey.trim().length === 0;
   const canSend =
     parseState === "done" &&
     stats.validos > 0 &&
     (isConsolidado || selectedMessages.length > 0) &&
     !messageTooLong &&
+    dateProblems.length === 0 &&
+    !missingApiKey &&
     sendState !== "loading";
+
+  let disabledReason = isConsolidado
+    ? "Carga un Excel con numeros validos."
+    : "Carga un Excel con numeros validos y selecciona al menos un ciclo.";
+  if (parseState === "done" && stats.validos > 0) {
+    if (missingApiKey) disabledReason = "Escribe la clave de envio.";
+    else if (dateProblems.length > 0) disabledReason = dateProblems[0];
+    else if (messageTooLong) disabledReason = "El SMS supera 160 caracteres.";
+  }
 
   return (
     <main className="app-shell">
@@ -421,15 +536,27 @@ export default function App() {
             }
           />
 
+          {dateProblems.length > 0 && (
+            <section className="panel">
+              {dateProblems.map((problem) => (
+                <p className="form-error" key={problem}>
+                  {problem}
+                </p>
+              ))}
+            </section>
+          )}
+
+          <ApiKeyField
+            value={apiKey}
+            onChange={handleApiKeyChange}
+            disabled={sendState === "loading"}
+          />
+
+          {sendError && <p className="form-error">{sendError}</p>}
+
           <SendButton
             canSend={canSend}
-            disabledReason={
-              messageTooLong
-                ? "El SMS supera 160 caracteres."
-                : isConsolidado
-                  ? "Carga un Excel con numeros validos."
-                  : "Carga un Excel con numeros validos y selecciona al menos un ciclo."
-            }
+            disabledReason={disabledReason}
             status={sendState}
             count={stats.validos}
             cycleCount={isConsolidado ? 1 : selectedMessages.length}
@@ -487,9 +614,10 @@ function ConsolidatedSummary({ data }) {
       </div>
 
       {extras > 0 && (
-        <p className="send-hint">
-          {extras} segmento(s) extra por tildes fuera de GSM-7. La app ya las
-          normaliza automaticamente antes de enviar.
+        <p className="form-error">
+          {extras} segmento(s) extra a facturar. Algunos mensajes traen caracteres
+          que no se pudieron convertir a GSM-7 (emojis, simbolos raros) o usan
+          € {"{ } [ ]"} que cuentan doble. Revisalos con "npm run check" antes de enviar.
         </p>
       )}
 
@@ -499,6 +627,24 @@ function ConsolidatedSummary({ data }) {
           recibiran mas de un SMS.
         </p>
       )}
+    </section>
+  );
+}
+
+function ApiKeyField({ value, onChange, disabled }) {
+  return (
+    <section className="panel">
+      <label className="cycle-field">
+        <span>Clave de envio</span>
+        <input
+          type="password"
+          autoComplete="off"
+          value={value}
+          disabled={disabled}
+          placeholder="La entrega el administrador del sistema"
+          onChange={(event) => onChange(event.target.value)}
+        />
+      </label>
     </section>
   );
 }

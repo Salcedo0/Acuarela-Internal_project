@@ -38,13 +38,47 @@ export function countSegments(text) {
   return length <= 70 ? 1 : Math.ceil(length / 67);
 }
 
-// Quita SOLO las tildes que rompen GSM-7 (á, í, ó, ú...).
-// Deja intactas las que si son GSM-7, para no convertir Munoz en Munoz ni Jose en Jose
-// cuando el original ya era valido: ñ, é, ü, à, ç se conservan tal cual.
+// Puntuacion "tipografica" que Excel/Word meten solos y que no existe en GSM-7.
+// Un solo caracter de estos pasa todo el SMS a UCS-2 (tope 70).
+const REPLACEMENTS = {
+  "“": '"', // “
+  "”": '"', // ”
+  "„": '"', // „
+  "«": '"', // «
+  "»": '"', // »
+  "‘": "'", // ‘
+  "’": "'", // ’
+  "‚": "'", // ‚
+  "´": "'", // ´
+  "`": "'",
+  "–": "-", // –
+  "—": "-", // —
+  "−": "-", // −
+  "‐": "-", // ‐
+  "‑": "-", // ‑
+  "…": "...", // …
+  "•": "-", // •
+  "°": "o", // °  (N° -> No)
+  "º": "o", // º
+  "ª": "a", // ª
+  "\t": " ",
+  " ": " ", // espacio duro
+  " ": " ",
+  " ": " ",
+  " ": " ",
+  "​": "", // espacio de ancho cero
+  "﻿": "",
+};
+
+// Quita SOLO las tildes que rompen GSM-7 (á, í, ó, ú...) y cambia la puntuacion
+// tipografica por su equivalente simple.
+// Deja intactas las que si son GSM-7, para no convertir Muñoz en Munoz ni José en Jose
+// cuando el original ya era valido: ñ, é, ü, à se conservan tal cual.
 export function toGsm7Safe(text) {
   return [...String(text || "")]
     .map((char) => {
       if (GSM_BASIC.includes(char) || GSM_EXT.includes(char)) return char;
+      if (char in REPLACEMENTS) return REPLACEMENTS[char];
 
       const stripped = char
         .normalize("NFD")

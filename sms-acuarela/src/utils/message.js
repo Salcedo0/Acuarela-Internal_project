@@ -23,17 +23,48 @@ export function buildSmsMessage(cycle) {
   return `Acueducto La Acuarela: Pague antes de ${fechaMaxima} para evitar suspension. Pague aqui: https://acueductolaacuarela.com/pago-factura`;
 }
 
-function toShortDate(dateText) {
+// "martes 12 de mayo de 2026" -> { day: 12, month: 5, year: 2026 }
+function parseSpanishDate(dateText) {
   const match = String(dateText || "").match(
     /(\d{1,2}) de ([a-záéíóú]+) de (\d{4})/i
   );
-
-  if (!match) return dateText;
+  if (!match) return null;
 
   const [, day, monthName, year] = match;
   const month = MONTHS[monthName.toLowerCase()];
+  if (!month) return null;
 
-  if (!month) return dateText;
+  const d = Number(day);
+  const m = Number(month);
+  const y = Number(year);
+  const date = new Date(y, m - 1, d);
+  // Rechaza fechas imposibles como "31 de febrero".
+  if (date.getMonth() !== m - 1 || date.getDate() !== d) return null;
 
-  return `${day.padStart(2, "0")}/${month}/${year}`;
+  return { day: d, month: m, year: y, date };
+}
+
+function toShortDate(dateText) {
+  const parsed = parseSpanishDate(dateText);
+  if (!parsed) return dateText;
+
+  return `${String(parsed.day).padStart(2, "0")}/${String(parsed.month).padStart(2, "0")}/${parsed.year}`;
+}
+
+// Devuelve el motivo por el que el ciclo NO se puede enviar, o null si esta bien.
+// Evita mandar "Pague antes de 12/05/2026" cuando esa fecha ya paso.
+export function cycleDateProblem(cycle, today = new Date()) {
+  if (!cycle || cycle.pendiente) return null;
+
+  const parsed = parseSpanishDate(cycle.fechaMaxima);
+  if (!parsed) {
+    return `La fecha del ${cycle.name} no se reconoce. Usa el formato "martes 12 de mayo de 2026".`;
+  }
+
+  const startOfToday = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+  if (parsed.date < startOfToday) {
+    return `La fecha maxima del ${cycle.name} (${toShortDate(cycle.fechaMaxima)}) ya paso. Editala antes de enviar.`;
+  }
+
+  return null;
 }
